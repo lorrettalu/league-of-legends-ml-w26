@@ -1,0 +1,1246 @@
+---
+title: "Predicting League of Legends Match Outcomes"
+subtitle: "PSTAT131 Final Project"
+author: "Lorretta Lu"
+date: "March 18th, 2026"
+output: 
+  html_document:
+    toc: true
+    toc_depth: 1
+    toc_stick: true
+    toc_title: "Table of Contents"
+    code_folding: show
+    css: styles.css
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Introduction
+The purpose of this project is to develop a model that will predict whether
+a team in League of Legends will win within the first 10 minutes of the game.
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/lol_cover.png")
+```
+
+# What is League of Legends?
+League of Legends is a MOBA (Multiplayer Online Battle Arena) game developed by
+Riot Games. A MOBA game is a subgenre of strategy video games where two teams
+of players compete on a structured battlefield. Each player controls a character
+that grows stronger as the match progresses. Each character has its own unique
+set of abilities.\
+League of Legends has multiple game modes, but this analysis will be focusing
+on the standard game mode known as Summoner's Rift, where it features two teams
+of five players. The game mode has five distinctive roles, one for each player:
+Top, Jungler, Middle, Bottom, Support (also known as Utility). There are
+currently 172 available characters and within each game, each player can
+play as one of the 172 characters individually for the entire match.
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/lol_champions.jpg")
+```
+
+## What Are We Studying?
+The main question that this project aims to answer is **"Can early-game statistics be used to accurately predict the outcome of a League of Legends match?"**\
+I personally think that early-game gold can predict the outcome of a League of
+Legends match, so I will be testing multiple early-game statistics and developing
+a model that can predict whether a team will win within the first 10 minutes
+of a match.\
+Now, why did we choose the first 10 minutes? League of Legends does get very complicated, but the "early game" is widely considered by the player community to be a critical window that sets the tone for the rest of the match. During this phase, players farm minions and jungle camps to accumulate gold and experience, which translates into items and levels that determine combat strength. So, can the first 10 minutes predict the final outcome of the match?
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Lillia_PetalsofSpringSkin.jpg")
+```
+
+## What Does the Data Look Like?
+The data set was collected using the Riot Games Match API, specifically targeting Challenger-ranked players in the North America server. Challenger is the highest rank in League of Legends, with most players being professional e-sports players and/or coaches that have played for years. These matches reflect high-level and competitive gameplay and were all played during March 2026.\
+The data set consists of 5,132 observations after cleaning across 564 unique matches, with each row representing one player's performance in a single match. Since each match has 10 players, every match contributes 10 rows to the data set.\
+The response variable is `win`, a binary variable indicating whether the player's team won (1) or lost (0) the match. The data set is balanced with approximately 50% wins and 50% losses, which is a given since every match has exactly 5 winners and 5 losers.\
+The predictors fall into three categories:
+
+* Individual Statistics: A player's gold (`goldAt10`), creep score (`csAt10`),
+experience points (`xpAt10`), and level (`levelAt10`) at 10 minutes.\
+
+* Individual Difference Statistics: The difference between a player and their
+lane opponent in gold (`goldDiff10`), creep score (`csDiff10`), experience
+points (`xpDiff10`), and level (`levelDiff10`) at 10 minutes.\
+
+* Team-Level Statistics: The team's total gold (`teamGoldAt10`), creep score
+(`teamCsAt10`), and experience points (`teamXpAt10`) at 10 minutes.\
+
+* Other: The individual's role within the team (`role`), whether the individual
+obtained the first kill within the match (`firstBlood`), the individual's
+vision score (`visionScore`), and the name of the champion that the individual
+plays for that game (`championName`).\
+
+You may also be wondering what "creep score" is, since it isn't a very common
+word within video games. For your notes, creep score is the total count of
+minions killed within the game. When you kill a minion, you obtain gold and
+experience points, which increase your level.\
+
+## Why?
+Players, including me, are often struggling within games and cannot tell the
+outcome of the match. League of Legends offers players to automatically forfeit
+once the game has reached the 15-minute mark. This model will be helpful in
+deciding to continue playing a game as well as strategizing around the
+most important predictors to win the game.\
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Sona_OriginalSkin.jpg")
+```
+
+# Loading Packages and Data
+To begin, let's load the required packages and data sets.
+```{r, message = FALSE}
+# loading required packages
+library(httr)
+library(jsonlite)
+library(dplyr)
+library(tibble)
+library(purrr)
+library(tidyverse)
+library(tidymodels)
+library(readr)
+library(patchwork)
+library(corrplot)
+library(glmnet)
+library(xgboost)
+library(vip)
+library(knitr)
+library(prettydoc)
+```
+
+```{r, results='hide'}
+# set up api and collect data
+
+API_KEY <- "RGAPI-50c2f68d-a0a2-4bde-a167-35080223f037"
+REGION <- "na1"
+ROUTING_REGION <- "americas"
+
+# LLM CITATION: CHATGPT and CLAUDE were used to generate this entire section.
+
+# request helper
+riot_get_json <- function(url, ..., max_tries = 5) {
+  for (i in seq_len(max_tries)) {
+    resp <- GET(url, add_headers(`X-Riot-Token` = API_KEY), ...)
+    sc <- status_code(resp)
+    
+    if (sc == 200) {
+      txt <- content(resp, "text", encoding = "UTF-8")
+      return(fromJSON(txt, simplifyVector = TRUE))
+    }
+    
+    # Handle rate limit
+    if (sc == 429) {
+      ra <- headers(resp)[["retry-after"]]
+      wait <- if (!is.null(ra)) as.numeric(ra) else 2
+      Sys.sleep(wait + 0.25)
+      next
+    }
+    
+    # Transient server issues
+    if (sc %in% c(500, 502, 503, 504)) {
+      Sys.sleep(1.5 * i)
+      next
+    }
+    
+    # Other errors: stop with info
+    stop(paste("Request failed:", sc, content(resp, "text", encoding = "UTF-8")))
+  }
+  
+  stop("Max retries exceeded for: ", url)
+}
+
+# timeline fetch for match data
+get_match_data <- function(match_id, routing = "americas") {
+  url <- paste0("https://", routing, ".api.riotgames.com/lol/match/v5/matches/", match_id)
+  riot_get_json(url)
+}
+
+# timeline fetch for timeline data
+get_timeline_data <- function(match_id, routing = "americas") {
+  url <- paste0("https://", routing, ".api.riotgames.com/lol/match/v5/matches/", match_id, "/timeline")
+  riot_get_json(url)
+}
+
+# extract true 10-minute features
+extract_10min_features <- function(match, timeline) {
+  participants <- match$info$participants
+  
+  frames <- timeline$info$frames
+  ts <- map_dbl(frames$timestamp, ~ .x, .default = NA_real_)
+  idx <- which.min(abs(ts - 600000))
+  frame <- frames[idx, ]
+  
+  frame_stats <- map_dfr(1:10, function(pid) {
+    p <- frame$participantFrames[[as.character(pid)]]
+    tibble(
+      participantId = as.integer(pid),
+      goldAt10 = p$totalGold,
+      csAt10 = p$minionsKilled + p$jungleMinionsKilled,
+      xpAt10 = p$xp,
+      levelAt10 = p$level
+    )
+  })
+  
+  tibble(
+    match_id = match$metadata$matchId,
+    participantId = as.integer(participants$participantId),
+    summonerName = participants$summonerName,
+    championName = participants$championName,
+    role = participants$teamPosition,
+    teamId = participants$teamId,
+    win = as.integer(participants$win),
+    firstBlood = as.integer(participants$firstBloodKill),
+    visionScore = participants$visionScore,
+    killsAt10 = NA_integer_,
+    deathsAt10 = NA_integer_,
+    assistsAt10 = NA_integer_
+  ) %>%
+    left_join(frame_stats, by = "participantId")
+}
+
+# collecting big data set locally
+# build big unique match ID list
+get_challenger_players <- function(queue = "RANKED_SOLO_5x5", region = "na1") {
+  url <- paste0("https://", region, ".api.riotgames.com/lol/league/v4/challengerleagues/by-queue/", queue)
+  riot_get_json(url)$entries
+}
+
+get_match_ids <- function(puuid, count = 20, routing = "americas") {
+  url <- paste0("https://", routing, ".api.riotgames.com/lol/match/v5/matches/by-puuid/",
+                puuid, "/ids?start=0&count=", count)
+  riot_get_json(url)
+}
+
+build_match_id_pool <- function(num_players = 50, matches_per_player = 10) {
+  players <- get_challenger_players()
+  puuids <- head(players$puuid, num_players)
+  
+  all_ids <- map(puuids, ~ get_match_ids(.x, count = matches_per_player)) %>%
+    unlist(use.names = FALSE) %>%
+    unique()
+  
+  all_ids
+}
+
+match_ids <- build_match_id_pool(num_players = 80, matches_per_player = 10)
+saveRDS(match_ids, "match_ids.rds")
+length(match_ids)
+
+# turn match ID into local data set
+collect_dataset <- function(match_ids,
+                            out_csv = "lol_10min_dataset.csv",
+                            save_every = 10) {
+  # load existing if present
+  if (file.exists(out_csv)) {
+    existing <- readr::read_csv(out_csv, show_col_types = FALSE)
+    done <- unique(existing$match_id)
+  } else {
+    existing <- tibble()
+    done <- character()
+  }
+  
+  new_ids <- setdiff(match_ids, done)
+  cat("Already have:", length(done), "matches\n")
+  cat("Need to fetch:", length(new_ids), "matches\n")
+  
+  buffer <- list()
+  k <- 0
+  
+  for (mid in new_ids) {
+    match <- tryCatch(get_match_data(mid), error = function(e) NULL)
+    if (is.null(match)) next
+    
+    timeline <- tryCatch(get_timeline_data(mid), error = function(e) NULL)
+    if (is.null(timeline)) next
+    
+    df <- tryCatch(
+      extract_10min_features(match, timeline),
+      error = function(e) {
+        cat("Skipping match", mid, "- error:", conditionMessage(e), "\n")
+        NULL
+      }
+    )
+    if (is.null(df)) next
+    buffer[[length(buffer) + 1]] <- df
+    k <- k + 1
+    
+    if (k %% save_every == 0) {
+      chunk <- bind_rows(buffer)
+      if (!file.exists(out_csv)) {
+        readr::write_csv(chunk, out_csv)
+      } else {
+        readr::write_csv(chunk, out_csv, append = TRUE)
+      }
+      buffer <- list()
+      cat("Saved", k, "new matches...\n")
+    }
+  }
+  
+  # flush remaining
+  if (length(buffer) > 0) {
+    chunk <- bind_rows(buffer)
+    if (!file.exists(out_csv)) {
+      readr::write_csv(chunk, out_csv)
+    } else {
+      readr::write_csv(chunk, out_csv, append = TRUE)
+    }
+  }
+  
+  invisible(TRUE)
+}
+
+match_ids <- readRDS("match_ids.rds")
+# commented to run script easily
+# collect_dataset(match_ids, out_csv = "final-project/data/lol_10min_dataset.csv",
+#                 save_every = 10)
+
+# read raw data
+df_raw <- read_csv("data/lol_10min_dataset.csv",
+                   show_col_types = FALSE)
+
+# checking raw data
+summary(df_raw)
+```
+
+Data collection involved three endpoints: the Challenger League endpoint to
+retrieve top-ranked players, Match History endpoint to retrieve match IDs for
+each player, and Match Timeline endpoint to extract frame-level statistics at
+the 10-minute mark. 
+
+# Data Citation
+As mentioned before, this data was collected using the [Riot Games Match API]
+(https://developer.riotgames.com/). 564 unique matches
+played during March 2026 were collected. The API is provided by Riot Games,
+which allows developers to access match histories, player statistics,
+game timeline data, etc. The formal data set citation can be found at the end
+of this paper.
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Dr._Mundo_CorporateMundoSkin.jpg")
+```
+
+# Cleaning and Feature Engineering the Data
+## Cleaning and Missing Values
+Alright, let's tidy the data! It's bound to be messy as it just got retrieved
+from the API. Within `df_raw`, it looks like there are 16 columns in total. Of those 16, 4
+columns have completely empty columns, filled with NA values. It is best
+to remove them so it doesn't alter model performance later down the line.
+
+```{r}
+# remove unusable columns - summonerName, killsAt10, deathsAt10, assistsAt10
+# reason: they are all NAs
+df_clean <- df_raw %>% 
+  select(
+    -summonerName,
+    -killsAt10,
+    -deathsAt10,
+    -assistsAt10
+  )
+```
+
+`summonerName` may have been removed due to the Riot Games' privacy policy.\
+Please note that kills (`killsAt10`), deaths (`deathsAt10`), and assists
+(`assistsAt10`) at 10 minutes were purposely not collected due to the complexity of
+event parsing.\
+
+There's no need to record duplicates for our model. It is best to remove them
+as well for optimal model performance!
+
+```{r}
+# remove duplicates
+df_clean <- df_clean %>% 
+  distinct(match_id, participantId, .keep_all = TRUE)
+```
+
+```{r}
+# remove likely remakes
+# a remake occurs when a player suddenly leaves before the 3-minute mark
+# other players may vote to end the game early if this happens
+# having cs at 0 by 10 minutes is very unusual and the team is bound to lose
+df_clean <- df_clean %>% 
+  filter(csAt10 > 0)
+```
+
+Remakes allow teams within League of Legends to end a match without penalty
+if a player has disconnected or is idle for at least 55 seconds within the
+first 3 minutes of the game. It is best to remove these from the data pool
+so we can study actual full-length games for the model. We can tell when
+a remake occurs for certain when the creep score at 10 minutes is zero,
+because players will need to gain creep score to progress within the game.\
+
+I noticed that some of the values within `role` were empty. I decided to remove
+those from the data set because if the API did not record the game properly,
+as well as manage to include the role, the game may not have started. To note,
+any empty `role` values always included an entire match of 10 players. I did
+not find any individuals who were just missing their own role.
+
+```{r}
+# remove df_clean$role when NA
+# if the API marked roles as NA, it means the game might not have started properly
+df_clean <- df_clean %>% 
+  filter(!is.na(role), role != "")
+```
+
+Now, to check for more missing values just in case...
+
+```{r}
+# check for missing values
+df_clean %>% summary()
+```
+
+Looks like there is none! We're all done tidying and cleaning here. Just to
+summarize, the data set was reduced from 5,648 raw observations to 5,132 
+cleaned observations.\
+
+The next step would include feature engineering, which is using our already
+existing variables and making more variables out of them! I'll show you
+what I mean.
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Teemo_BeemoSkin.jpg")
+```
+
+## Feature Engineering
+Using the current variables, it would be interesting to derive even more
+features within the game...such as statistical differences between you
+and your lane opponent!
+```{r}
+# find lane opponent difference in gold, cs, xp, and levels
+# shows how much ahead the player is compared to the enemy in the same role
+df_features <- df_clean %>% 
+  group_by(match_id, role) %>% 
+  mutate(
+    goldDiff10 = goldAt10 - (sum(goldAt10) - goldAt10),
+    csDiff10 = csAt10 - (sum(csAt10) - csAt10),
+    xpDiff10 = xpAt10 - (sum(xpAt10) - xpAt10),
+    levelDiff10 = levelAt10 - (sum(levelAt10) - levelAt10)
+  ) %>% 
+  ungroup()
+```
+
+I also think it'd be interesting to see the team aggregates as well. Maybe
+those statistics affect the game outcome as well!
+```{r}
+# find team aggregates in gold, cs, and xp
+# shows team total statistics
+df_features <- df_features %>% 
+  group_by(match_id, teamId) %>% 
+  mutate(
+    teamGoldAt10 = sum(goldAt10),
+    teamCsAt10 = sum(csAt10),
+    teamXpAt10 = sum(xpAt10)
+  ) %>% 
+  ungroup()
+```
+
+I saved the new data set here.
+```{r}
+# save cleaned data set
+write_csv(df_features, "data/lol_10min_clean.csv")
+```
+
+Time for some exploratory data analysis!
+
+# Exploratory Data Analysis (EDA)
+
+Let's explore the relationships between certain variables. It'd be interesting
+to look at a `csAt10` density plot!
+```{r}
+# distribution of early game cs density chart
+csAt10_density <- df_features %>% 
+  mutate(win = factor(win, labels = c("Loss", "Win"))) %>% 
+  ggplot(aes(x = csAt10, fill = win)) +
+  geom_density(alpha = 0.5) +
+  labs(title = "CS at 10", x = "CS", y = "Density", fill = "Outcome")
+csAt10_density 
+```
+
+The density plot above displays the distribution of raw creep score at 10
+minutes (`csAt10`) separated by match outcome. This plot is interesting
+because it shows two humps, displaying a bimodal distribution. The first hump is
+around 15 CS while the second hump is around 70-85 CS.\
+It does not look like creep score has significant predictability power because
+the two humps overlap quite a bit, especially within the first hump. The
+losers look like they tend to have 5-10 less CS compared to the winners, but
+that is not a big difference.\
+I wonder why it looks that way...let's see. I know that some roles don't need
+to get CS, which might be why.\
+
+Let's see a bivariate comparison between `role`, `csAt10`, and `outcome`.
+```{r}
+# boxplot of role, csAt10, and outcome
+roleCsAt10_boxplot <- df_features %>% 
+  mutate(win = factor(win, labels = c("Loss", "Win"))) %>% 
+  ggplot(aes(x = role, y = csAt10, fill = win)) +
+  geom_boxplot(alpha = 0.7) +
+  labs(title = "CS at 10 Minutes by Role and Outcome",
+       x = "Role",
+       y = "CS at 10 Minutes",
+       fill = "Outcome")
+roleCsAt10_boxplot
+```
+
+The boxplot above displays the distribution of creep score at 10 minutes (`csAt10`)
+broken down by role and match outcome. This plot directly addresses the bimodal
+distribution observed in the `csAt10` density plot.\
+What's interesting is that different roles have fundamentally different CS
+patterns. Bottom, Middle, and Top have the highest CS (around 75-88),
+while Jungle and Support have lower CS. Jungle has a slightly lower median
+around 72-75 CS while Support has CS of around 10-15. This is natural,
+as Support players are not expected to farm minions and instead focus on
+vision control and protecting their teammates.\
+What is also interesting is that Middle seems to have a noticeably higher median
+compared to the other roles (it looks like 85 CS).
+This suggests that mid lane farming may be important for winning.\
+On the other side, it shows the winning Support having a lower median than the
+losing Support (it looks like the median is around 15 CS).
+This shows that a Support player's CS does not matter in terms of winning.\
+It looks like `role` may be an important contextual predictor.\
+
+Now, I wonder if difference in CS is any different...\
+
+Let's see how `csDiff10` looks compared to `csAt10` now!
+```{r}
+# density chart of csDiff10
+csDiff10_density <- df_features %>% 
+  mutate(win = factor(win, labels = c("Loss", "Win"))) %>% 
+  ggplot(aes(x = csDiff10, fill = win)) +
+  geom_density(alpha = 0.5) +
+  labs(title = "CS Difference at 10 Minutes",
+       x = "CS Difference",
+       y = "Density",
+       fill = "Outcome")
+csDiff10_density
+```
+
+The density plot above displays the distribution of CS difference at 10 minutes
+(`csDiff10`) separated by match outcome. Both curves are centered around 0,
+which is expected. For every player winning in their lane, the enemy player will
+have an equal deficit.\
+The distributions are pretty close to each other.
+It looks like there is barely a difference between winning and losing teams,
+with a slightly bigger CS difference (+5) for the winners.\
+This plot is a bit better since it removes the bimodal distribution from
+the `csAt10` density plot and it does show that being ahead in CS means you will
+win. It still doesn't give as much information as I'd like to though.\
+
+## Correlation Matrix
+Let's do a correlation matrix to tie up our EDA section nicely. I'll use
+the variables that were specifically collected at 10 minutes within the game.
+```{r}
+# correlation matrix of numeric variables
+# select variables
+# win, goldAt10, csAt10, xpAt10, levelAt10, goldDiff10, csDiff10, xpDiff10,
+# levelDiff10, teamGoldAt10, teamCsAt10, teamXpAt10
+correlation_matrix <- df_features %>% 
+  select(win, goldAt10, csAt10, xpAt10, levelAt10, goldDiff10, csDiff10, xpDiff10,
+         levelDiff10, teamGoldAt10, teamCsAt10, teamXpAt10) %>% 
+  cor() 
+
+# table for clearer correlation analysis
+correlation_matrix_table <- correlation_matrix %>% 
+  as.data.frame() %>% 
+  select(win) %>% 
+  arrange(desc(abs(win)))
+correlation_matrix_table %>% 
+  knitr::kable(caption = "Correlation Matrix Table")
+```
+
+From the correlation matrix table above, it looks like the raw individual
+statistics (`goldAt10`, `xpAt10`, `levelAt10`, and `csAt10`) are significantly
+weaker compared to the other predictors. Their respective values
+(0.135, 0.067, 0.055, and 0.041) are all very weak compared to the strongest
+predictor (`teamGoldAt10`) at 0.275. It looks like all of the team-level
+aggregate statistics have very strong predicting power. `teamXpAt10` has a
+correlation coefficient of 0.193 while `teamCsAt10` has a coefficient of 0.172.
+This suggests that a team's collective early-game performance is more predictive
+of winning. As for the statistics that are related to individual differences,
+`goldDiff10` is the strongest of the category with a coefficient value of
+0.234. `xpDiff10` follows with 0.196. `levelDiff10` with 0.162 and `csDiff10`
+with 0.147. With this, it does seem that having an advantage over your
+lane opponent is important within League of Legends if you want to win your
+games, especially having an overall team advantage.\
+
+Let's do a correlation plot now.
+```{r}
+# make correlation plot
+corrplot(correlation_matrix,
+         method = "color",
+         type = "upper",
+         tl.col = "black",
+         tl.srt = 45,
+         title = "Correlation Matrix",
+         mar = c(0, 0, 1, 0),
+         diag = FALSE,
+         addCoef.col = "white",
+         number.cex = 0.5)
+```
+
+The heatmap visualizes the correlation matrix table. It looks like some predictors
+have multicollinearity with one another. For one, `xpAt10` and `levelAt10` are very
+highly correlated, with a correlation coefficient of 0.96. This does make sense
+though within the game, as experience points do increase with level and level 
+very much depends on the amount of experience points gained. The same logic
+applies to `xpDiff10` and `levelDiff10`, who share a correlation coefficient of
+0.87. `teamCsAt10` and `teamXpAt10` makes sense as well, since gaining CS increases
+experience points as well.\
+
+From this EDA section, it appears that it is best we exclude the raw individual
+statistics (`goldAt10`, `csAt10`, `xpAt10`, and `levelAt10`). The difference
+statistics that came from feature engineering capture much more information and
+aren't as highly correlated.\
+
+However, `levelDiff10` will be removed as well, due to its high correlation with
+`xpDiff10`. `xpDiff10` will be kept.\
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Lux_PajamaGuardianSkin.jpg")
+```
+
+# Setting Up for the Models
+Time to start fitting models! Let's start with factoring, splitting, creating
+the recipe, and so forth to create our baseline model first. Remember to set
+a seed so that the numbers mentioned in this report are reproducible!
+```{r}
+# set seed for reproducibility
+set.seed(123)
+```
+
+Let's also make sure that `win` and `role` are factored so that the models
+work properly. `win` needs to be factored because the `tidymodels` package will
+treat the problem as a regression task due to trying to predict it as a continuous
+number rather than a class label. As for `role`, it is originally stored with
+character strings of 5 possible values. Factoring it tells R that it is a
+categorical variable with a fixed set of known levels rather than just text. This
+will also help with creating our recipe down the line...
+```{r}
+# factor df_features$win and df_features$role
+df_model <- df_features %>% 
+  mutate(
+    win = factor(win, levels = c(0, 1), labels = c("Loss", "Win")),
+    role = factor(role)
+  )
+```
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Lillia_FaerieCourtSkin.jpg")
+```
+
+## Split the Data
+We must split the data into a training and testing set first. The split I chose is
+a 80/20 ratio, which is 80% training and 20% testing. The training set will be used
+to train the models while the testing set acts as a test to see if the model works.
+To preserve the distribution of the response variable, the split was stratified by 
+`win`, ensuring that both sets contain similar proportions of wins and losses.
+```{r}
+# 80/20 split, stratified on win
+df_split <- initial_split(df_model, prop = 0.80, strata = win)
+df_train <- training(df_split)
+df_test <- testing(df_split)
+```
+
+I also want to make sure that the data was split correctly.
+```{r}
+# verify train and test
+nrow(df_train)
+nrow(df_test)
+nrow(df_features)
+```
+
+Looks like it split correctly! 4105 + 1027 = 5132, which is perfect.\
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Ahri_SpiritBlossomSkin.jpg")
+```
+
+## Create the Recipe
+Now, let's move onto creating a recipe for the models to follow. 9 predictors
+will be used within the recipe: `goldDiff10`, `csDiff10`, `xpDiff10`,
+`teamGoldAt10`, `teamCsAt10`, `teamXpAt10`, `role`, `firstBlood`, and
+`visionScore`. Since the `role` variable is categorical with five levels being
+Top, Middle, Bottom, Support, and Jungle, they must be turned numeric with
+`step_dummy()`. All numeric predictors also operate on different scales, so they
+should be normalized.
+```{r}
+# recipe
+log_recipe <- recipe(win ~ goldDiff10 + csDiff10 + xpDiff10 + teamGoldAt10 +
+                       teamCsAt10 + teamXpAt10 + role + firstBlood + visionScore, 
+                     data = df_train) %>% 
+  step_dummy(role) %>% 
+  step_normalize(all_numeric_predictors())
+```
+
+We can't forget about resampling!
+
+## K-Fold Cross-Validation
+In this project, 5 folds will be created to conduct K-Fold Cross-Validation. This
+is because it is faster to load but still reliable. This is a robust resampling
+technique within machine learning that splits the data set into equally-sized
+subsamples, or folds. The model is trained k times (in this case, 5 times). 
+
+```{r}
+# 5-fold cross-validation stratified on win
+cv_folds <- vfold_cv(df_train, v = 5, strata = win)
+```
+
+## Building the Models
+### Baseline Model
+Let's build models! I have chosen accuracy as my metric because my classes
+are balanced. It just compares predicted values to actual values, which
+makes it a valid metric. The higher the accuracy is, the better the model
+will be. However, we do not want the accuracy to be absolutely perfect
+either, which indicates data over-fitting. Alright, let's dive in!\
+
+To note, when building a model, you need to specify the model you need to fit,
+fit the parameters you want to tune, set the engine, and choose the mode (which
+can only be either regression or classification).
+
+```{r}
+# model specification
+log_spec <- logistic_reg() %>% 
+  set_engine("glm") %>% 
+  set_mode("classification")
+```
+
+Afterwards, please set the workflow, fit the model on training data, fit
+the resamples on the cross-validation folds, and collect the metrics!
+
+```{r}
+# workflow
+log_workflow <- workflow() %>% 
+  add_recipe(log_recipe) %>% 
+  add_model(log_spec)
+
+# fit model
+log_fit <- log_workflow %>% 
+  fit(data = df_train)
+
+# fit resamples on cross-validation folds
+log_rs <- log_workflow %>% 
+  fit_resamples(
+    resamples = cv_folds,
+    metrics = metric_set(accuracy, roc_auc, sensitivity, specificity),
+    control = control_resamples(save_pred = TRUE)
+  )
+
+# view metrics (roc auc 0.719 accuracy 0.66)
+collect_metrics(log_rs)
+```
+
+It looks like the baseline model has an accuracy of 66%, which is reasonable!\
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Yone_HighNoonSkin.jpg")
+```
+
+### Elastic Net Model
+Time to do our other models! I want to do Elastic Net, Decision Tree, Random
+Forest, and Boosted Trees models, because they are all suitable for
+classification problems like these.
+I'll walk you through creating my Elastic Net
+model, and then show the rest of the models without instructions.\
+
+Again, start by specifying the model you'd like to fit and the parameters
+you want to fit. Please make sure to specify the engine and the classification
+or regression mode as well.
+
+```{r}
+# elastic net model specification
+# LLM CITATION: Used CLAUDE for making en_spec
+en_spec <- logistic_reg(
+  penalty = tune(),
+  mixture = tune()
+) %>% 
+  set_engine("glmnet") %>% 
+  set_mode("classification")
+```
+
+Set up the workflow! Add the recipe and model in when doing this.
+
+```{r}
+# elastic net workflow
+en_workflow <- workflow() %>% 
+  add_recipe(log_recipe) %>% 
+  add_model(en_spec)
+```
+
+Create a tuning grid to specify the ranges and levels of the parameters
+you want to tune. Then tune the model and choose the workflow, number of 
+resampling folds, and the tuning grid you want to use for tuning your model.
+I also saved it to an RDS file so that I do not have to wait for over 15 minutes
+every time I run it.
+
+```{r}
+# tuning grid
+en_grid <- grid_regular(
+  penalty(range = c(-4, 0)),
+  mixture(range = c(0, 1)),
+  levels = 10
+)
+
+# tune with cross-validation
+# en_tune <- tune_grid(
+#   en_workflow,
+#   resamples = cv_folds,
+#   grid = en_grid
+# )
+
+# save elastic net tuning to avoid rerunning time
+if (file.exists("models/en_tune.rds")) {
+  en_tune <- readRDS("models/en_tune.rds")
+} else {
+  en_tune <- tune_grid(en_workflow, resamples = cv_folds, grid = en_grid)
+  saveRDS(en_tune, "models/en_tune.rds")
+}
+```
+
+That's it for the Elastic Net Model! I'll print out the code for the rest
+of the models and we'll get back together afterwards.
+
+### Decision Tree Model
+```{r}
+# decision tree model specification
+dt_spec <- decision_tree(
+  cost_complexity = tune(),
+  tree_depth = tune(),
+  min_n = tune()
+) %>% 
+  set_engine("rpart") %>% 
+  set_mode("classification")
+
+# workflow
+dt_workflow <- workflow() %>% 
+  add_recipe(log_recipe) %>% 
+  add_model(dt_spec)
+
+# tuning grid
+dt_grid <- grid_regular(
+  cost_complexity(range = c(-4, -1)),
+  tree_depth(range = c(1, 10)),
+  min_n(range = c(2, 20)),
+  levels = 5
+)
+
+# tune with cross-validation
+# dt_tune <- tune_grid(
+#   dt_workflow,
+#   resamples = cv_folds,
+#   grid = dt_grid
+# )
+
+# save decision tree tuning to avoid rerunning time
+if (file.exists("models/dt_tune.rds")) {
+  dt_tune <- readRDS("models/dt_tune.rds")
+} else {
+  dt_tune <- tune_grid(dt_workflow, resamples = cv_folds, grid = dt_grid)
+  saveRDS(dt_tune, "models/dt_tune.rds")
+}
+```
+
+### Random Forest Model
+```{r}
+# random forest model specification
+rf_spec <- rand_forest(
+  mtry = tune(),
+  trees = tune(),
+  min_n = tune()
+) %>% 
+  set_engine("ranger") %>% 
+  set_mode("classification")
+
+# workflow
+rf_workflow <- workflow() %>% 
+  add_recipe(log_recipe) %>% 
+  add_model(rf_spec)
+
+# tuning grid
+# LLM CITATION: used CLAUDE to make rf_grid
+rf_grid <- grid_regular(
+  mtry(range = c(1, 10)),
+  trees(range = c(100, 600)),
+  min_n(range = c(2, 20)),
+  levels = 5
+)
+
+# tune with cross-validation
+# rf_tune <- tune_grid(
+#   rf_workflow,
+#   resamples = cv_folds,
+#   grid = rf_grid
+# )
+
+# save random forest tuning to avoid rerunning time
+if (file.exists("models/rf_tune.rds")) {
+  rf_tune <- readRDS("models/rf_tune.rds")
+} else {
+  rf_tune <- tune_grid(rf_workflow, resamples = cv_folds, grid = rf_grid)
+  saveRDS(rf_tune, "models/rf_tune.rds")
+}
+```
+
+### Boosted Trees Model
+```{r}
+# boosted trees model specification
+# LLM CITATION: CLAUDE made bt_spec
+bt_spec <- boost_tree(
+  trees = tune(),
+  learn_rate = tune(),
+  tree_depth = tune(),
+  min_n = tune(),
+) %>% 
+  set_engine("xgboost") %>% 
+  set_mode("classification")
+
+# workflow
+bt_workflow <- workflow() %>% 
+  add_recipe(log_recipe) %>% 
+  add_model(bt_spec)
+
+# tuning grid
+# LLM CITATION: CLAUDE made bt_grid
+bt_grid <- grid_regular(trees(range = c(100, 600)),
+                        learn_rate(range = c(-3, -1)),
+                        tree_depth(range = c(1, 10)),
+                        min_n(range = c(2, 20)),
+                        levels = 4)
+
+# tune with cross-validation
+# bt_tune <- tune_grid(
+#   bt_workflow,
+#   resamples = cv_folds,
+#   grid = bt_grid
+# )
+
+# save boosted trees tuning to avoid rerunning time
+if (file.exists("models/bt_tune.rds")) {
+  bt_tune <- readRDS("models/bt_tune.rds")
+} else {
+  bt_tune <- tune_grid(bt_workflow, resamples = cv_folds, grid = bt_grid)
+  saveRDS(bt_tune, "models/bt_tune.rds")
+}
+```
+
+Yippee! We're almost there.
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Mordekaiser_PentakillSkin.jpg")
+```
+
+## Tuning Results
+Let's see the results of our tuning. First up is **Elastic Net**.
+```{r}
+# view elastic net model
+en_view <- autoplot(en_tune)
+en_view
+```
+
+The cross-validation performance of the model is shown across a grid of
+hyperparameter combinations, with the amount of regularizaton on the x-axis and
+the three performance metrics (`accuracy`, `brier_class`, `roc_auc`) shown across
+all three panels.\
+Accuracy seems to stay pretty stable at around 65%. Performance then starts to
+deteriorate with excessive regularization. The Brier score remains stable
+around 0.217 and suddenly rises with more regularization as well. ROC AUC is quite
+similar, with a stable ROC AUC value at around 0.71 and performance begins to
+drop after lots of regularization.\
+It seems that most predictors contribute meaningfully to the model, which is
+consistent to the correlation analysis where all predictors showed some positive
+relationship with `win`.\
+
+The next model is **Decision Tree**.
+```{r}
+dt_view <- autoplot(dt_tune)
+dt_view + theme(strip.text.x = element_text(size = 7))
+```
+
+The cross-validation performance of the Decision Tree model can be seen
+across the grid of hyperparameter combinations up above. The cost-complexity
+parameter is shown on the x-axis, the five-colored lines each represent a tree
+depth, and the five columns represent different minimal node sizes. The same
+three performance metrics can be seen as well.\
+For `accuracy`, it looks like tree depth has the most pronounced effect on it. 
+Tree depth of 1 seems to consistently be the worst performer across all panels,
+which kind of matches the logistic regression baseline. This makes sense because
+one split cannot capture everything in the data. Across all tree depths,
+it looks like accuracy decreases as the cost-complexity parameter increases.\
+For `brier_class`, it looks like the more tree depth there is, the more it 
+achieves at low cost-complexity. As cost-complexity increases, `brier_class` 
+increases as the tree depth increases.\
+For `roc_auc`, it looks like tree depth 10 achieves the highest ROC AUC score
+at low cost-complexity while depth 1 has the lowest ROC AUC. This suggests deeper
+trees are better at ranking predictions.\
+From this visualization, we can see that the relationship between early-game
+statistics and match outcomes is complex enough to require many splits.\
+
+The next model is **Random Forest**.
+```{r}
+rf_view <- autoplot(rf_tune)
+rf_view + theme(strip.text.x = element_text(size = 7))
+```
+
+The cross-validation performance of the Random Forest model can be seen up above.
+The number of randomly selected predictors at each split is shown on the x-axis,
+the five colored lines represent different numbers of trees, and the five columns
+each represent a different minimal node size. Again, three performance metrics
+are shown across the three rows.\
+For `accuracy` and `roc_auc`, as the number of predictors increase, so does the metric.
+This means that better decisions are being made as more predictors are being
+considered. However, both performance metrics show how the number of trees do not
+have much effect on the performance of the model. This is evident in how
+closely knit together the colored lines are. The model stabilizes quickly and
+adding more trees does not really do much.\
+As for `brier_class`, it follows the inverse pattern of `accuracy` and `roc_auc`.
+Still, the more randomly selected predictors there are, the better
+the performance is. The predictions are getting more confident and 
+well-calibrated! It is also similar to the other performance metrics in how the
+number of trees has a minimal effect on it.\
+From this visualization, we can see that the model likes to use all available
+predictors at each split, a large number of trees, and small node sizes. This
+suggests that the model likes flexibility and complexity at the individual
+tree level.\
+
+The last model to view is **Boosted Trees**.
+```{r}
+bt_view <- autoplot(bt_tune)
+ggsave("project-work/bt_tune.png", bt_view, width = 20, height = 14)
+knitr::include_graphics("project-work/bt_tune.png")
+```
+
+Like all of the other visualizations before this, it displays the
+cross-validation performance across a grid of hyperparameter combinations.
+The number of trees is shown on the x-axis, the four colored lines represent
+different minimal node sizes, and the 16 columns represent combinations of
+tree depth.\
+For `accuracy`, tree depth and the number of trees seem to have a strong
+effect on this performance metric. Performance rises steadily as more trees are
+added and as tree depth increases.\
+For `brier_class`, it is similar to `accuracy` in how tree depth and the number
+of trees increase performance. Compared to the Random Forest model, it shows much
+better values. This model produces more confident and well-calibrated probability
+estimates.\
+For `roc_auc`, it mirrors the pattern found in `accuracy` as well. It does
+look like that the model benefits from more trees and more tree depth.\
+More tree depth, less node sizes and more number of trees are what this model
+needs.
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Sona_ImmortalJourneySkin.jpg")
+```
+
+It looks like Boosted Trees is our best model with 600 trees, node size of 2, 
+tree depth of 10, a learning rate of 0.1, and a ROC AUC of 0.964.
+Let's confirm with the cross-validation accuracy.\
+
+# Evaluate the Models
+First, let's start by comparing our accuracy metrics of each model
+with each other.
+```{r}
+# baseline regression model get cross-validation accuracy (0.6599)
+log_rs_metrics <- collect_metrics(log_rs)
+log_cv_acc <- log_rs_metrics %>% 
+  filter(.metric == "accuracy") %>% 
+  pull(mean)
+
+# elastic net model get cross-validation accuracy (0.666)
+en_cv_acc <- show_best(en_tune, metric = "accuracy", n = 1) %>% 
+  pull(mean)
+
+# decision tree model get cross-validation accuracy (0.734)
+dt_cv_acc <- show_best(dt_tune, metric = "accuracy", n = 1) %>% 
+  pull(mean)
+
+# random forest model get cross-validation accuracy (0.847)
+rf_cv_acc <- show_best(rf_tune, metric = "accuracy", n = 1) %>% 
+  pull(mean)
+
+# boosted trees model get cross-validation accuracy (0.9018)
+bt_cv_acc <- show_best(bt_tune, metric = "accuracy", n = 1) %>% 
+  pull(mean)
+
+# create model accuracy comparison table
+model_comparison <- tibble(
+  Model = c("Logistic Regression", "Elastic Net", "Decision Tree",
+            "Random Forest", "Boosted Trees"),
+  `Cross-Validation Accuracy` = c(log_cv_acc, en_cv_acc, dt_cv_acc, rf_cv_acc,
+                                  bt_cv_acc)
+) %>% 
+  mutate(
+    `Cross-Validation Accuracy` = scales::percent(`Cross-Validation Accuracy`,
+                                                  accuracy = 0.1)
+  )
+model_comparison %>% 
+  knitr::kable(align = "lrrr",
+               caption = "Model Accuracy Comparison Table")
+```
+
+It looks like our baseline accuracy is 65.99%. When we take a look at the rest
+of these accuracies, it looks like the Elastic Net Model has an accuracy of 66.6%.
+The Decision Tree Model has an accuracy of 73.4%,
+which is interesting as it shows improved performance.
+The Random Forest accuracy is at 84.7%. Finally, the Boosted Trees accuracy is
+at 90.2%, proving it to be our best model yet.\
+
+From this, it looks like our top model is indeed Boosted Trees.
+Here comes the big moment: let's test it on our testing set!\
+
+# Testing and Evaluating the Model
+We must first fit the model to the training data in preparation for testing.
+```{r}
+# show best combination by roc_auc
+best_bt <- select_best(bt_tune, metric = "roc_auc")
+
+# finalize workflow
+bt_final <- bt_workflow %>% 
+  finalize_workflow(best_bt)
+
+# fit on training
+bt_fit <- bt_final %>% 
+  fit(data = df_train)
+```
+
+Here we go! Time to test.
+
+```{r}
+# evaluate on test
+bt_preds <- bt_fit %>% 
+  predict(df_test) %>% 
+  bind_cols(df_test %>% select(win))
+
+# confusion matrix (sorry, couldn't figure out how to knitr::kable it)
+conf_mat(bt_preds, truth = win, estimate = .pred_class)
+
+# accuracy
+accuracy(bt_preds, truth = win, estimate = .pred_class) %>% 
+  knitr::kable(caption = "Accuracy of Tested Boosted Trees Model")
+```
+
+The Boosted Trees model achieved a final test accuracy of 96%, corresponding to
+a **testing error of 4%**. The model correctly identified 986 out of 1,027 test
+observations, with only 41 mistakes. Out of those mistakes,
+20 wins were identified as losses incorrectly and 21 losses were identified as
+wins incorrectly. This model is the best for its minimal testing error
+as well as for its symmetrical errors.\
+
+Let's get the full Boosted Trees metrics to check if everything else
+seems okay about the model before using it on the testing data.
+
+```{r}
+# boosted trees prob and class predictions combined
+bt_preds_full <- bt_fit %>% 
+  predict(df_test, type = "prob") %>% 
+  bind_cols(predict(bt_fit, df_test)) %>% 
+  bind_cols(df_test %>% select(win))
+
+# get full boosted trees metrics
+bt_metrics_full <- bind_rows(
+  accuracy(bt_preds_full, truth = win, estimate = .pred_class),
+  roc_auc(bt_preds_full, truth = win, .pred_Loss),
+  sensitivity(bt_preds_full, truth = win, estimate = .pred_class),
+  specificity(bt_preds_full, truth = win, estimate = .pred_class),
+  precision(bt_preds_full, truth = win, estimate = .pred_class),
+  f_meas(bt_preds_full, truth = win, estimate = .pred_class)
+) %>% 
+  select(.metric, .estimate)
+
+# print metrics table
+bt_metrics_full %>% 
+  knitr::kable(align = "lr",
+               caption = "Boosted Trees Final Test Set Performance")
+```
+
+The model looks pretty good on each metric! The ROC AUC of 0.989 is very close
+to the theoretical maximum of 1.0, which means the model is nearly perfect at
+ranking winning players. The near identical sensitivity and specificity at
+respectively 0.959 and 0.961 shows that the model performs well at identifying
+both wins and losses. Sensitivity measures how well the model correctly identifies
+wins while specificity measures how well the model correctly identifies losses.
+A precision of 0.961 shows that the model is correct 96.1% of the time. Taking
+into account of the F1 Score of 0.96, it shows that this model is doing very well
+and robust.
+
+## Variable Importance Plot
+Now that we have confirmed the best model, let's see which early-game statistic
+seems to have the most predicting power over a match outcome in League of Legends
+with a variable importance plot!
+
+```{r}
+# variable importance plot for boosted trees
+bt_fit %>% 
+  extract_fit_engine() %>% 
+  vip(num_features = 10) +
+  labs(title = "Variable Importance for Boosted Trees",
+       x = "Importance",
+       y = "Variable")
+```
+
+It looks like `teamGoldAt10` is the most significant predictor when it comes to
+predicting the outcome of a League of Legends game. The other team-level
+aggregate statistics also seem to be very important as well, just not as much
+as having a team gold advantage. The saying that League of Legends is a team game
+seems to be true!\
+This makes sense because gold is the biggest indicator of individual success 
+within the game as well. More gold means more items, more CS, more levels, and
+more damage.
+
+# Conclusion
+Now that we reached the end of this project, please allow me to wrap it all up
+for you. The main question that we were originally trying to answer is, **"Can
+early-game statistics be used to accurately predict the outcome of a League
+of Legends match?"** After using five classification models (Logistic Regression,
+Elastic Net, Decision Tree, Random Forest, and Boosted Trees), the results
+do show that early-game statistics are highly predictive of match outcomes within
+the Challenger Rank, especially statistics at the team level. `teamGoldAt10`,
+`teamXpAt10`, and `teamCsAt10` are the most important predictors in that order,
+indicating that early-game dominance as a team is more predictive of winning.\
+
+Back to the models, the simplest models are Logistic Regression and Elastic Net.
+They each established a baseline accuracy of around 65%. It suggests that a linear
+relationship between early-game statistics and winning does exist, but it is not
+strong enough to be captured. The Decision Tree model comes out to a CV accuracy of
+73.4%, confirming that non-linear relationships and interactions between predictors
+play an important role. Random Forest has a CV accuracy of 84.7%. Boosted Trees has
+the best CV accuracy with 90.2%, a test accuracy of 96%, and a ROC AUC of 0.989,
+displaying the best performance.
+
+## Limitations
+I'd like to address that the high accuracy values may be inflated by the team-level
+predictors, due to how every 5 players will have the same value and the enemy 5 players
+will have the same deficit. This creates a strong structural signal that the model
+might be using.\
+Another issue I'd like to address is that this data only covers players within
+the Challenger rank. This will not be the case for other ranks, especially for
+newer players learning the game. Future research should address these limitations 
+by restructuring the data at match level. Expanding the data set to even more
+ranks, such as Gold or Platinum, would allow for a comparison of early-game
+statistics at different skill levels.\
+Also, incorporating predictors
+that required event parsing, such as `killsAt10`, `assistsAt10`, and `deathsAt10`
+will definitely be useful in providing a better picture of how early-game
+statistics impact match outcomes. I'd also like to one day take counter-picking
+champions into play, since certain champions have higher win rates than other
+champions. How these champions interact with early-game statistics will definitely
+be interesting to look at.\
+
+## Takeaways
+Overall, this project was a lot of fun for me. I personally have been
+working on a lot of projects that were on topics that I didn't have
+a lot of interest in, so finally being able to do data analysis on
+something fun that I was genuinely curious about was a breath of fresh air!
+I also liked that I got to learn a lot about machine learning and
+expand on my data analysis skills. I feel a lot more confident as a Statistics
+& Data Science major and I'd love to do more projects similar to this one.
+
+# Sources
+Riot Games. (2026). Riot Games Match API (Version 5) [Application programming
+interface]. https://developer.riotgames.com/apis
+\
+The rest of the League of Legends domain knowledge came from personal
+experience or were double checked from the [League of Legends Wiki](https://wiki.leagueoflegends.com/en-us/).
+
+```{r, echo=FALSE, out.width="80%", fig.align='center'}
+knitr::include_graphics("project-work/fun_pics/Sona_PrestigeImmortalJourneySkin.jpg")
+```
